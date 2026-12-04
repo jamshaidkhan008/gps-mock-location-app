@@ -1,7 +1,10 @@
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val mapTilerApiKey = System.getenv("MAPTILER_API_KEY") ?: ""
 
 android {
     namespace = "com.gpsmock.location"
@@ -11,8 +14,18 @@ android {
         applicationId = "com.gpsmock.location"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
+
+        buildConfigField(
+            "String",
+            "MAPTILER_API_KEY",
+            "\"$mapTilerApiKey\""
+        )
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
