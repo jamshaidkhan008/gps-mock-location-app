@@ -1,23 +1,28 @@
+
 package com.gpsmock.location
 
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.location.*
 import android.os.*
-import android.graphics.Color
+import android.text.InputType
 import android.view.ViewGroup
 import android.widget.*
-import android.text.InputType
 import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.events.MapEventsReceiver
+import java.net.URLEncoder
 import java.util.Locale
 
 class MainActivity : Activity(), MapEventsReceiver {
@@ -30,6 +35,9 @@ class MainActivity : Activity(), MapEventsReceiver {
     private var selected = GeoPoint(31.5204, 74.3587)
     private var marker: Marker? = null
     private var mockReady = false
+
+    private var currentStyle = "hybrid-v4"
+    private val styleButtons = mutableMapOf<String, Button>()
 
     private val route = mutableListOf<GeoPoint>()
     private var routeLine: Polyline? = null
@@ -45,11 +53,7 @@ class MainActivity : Activity(), MapEventsReceiver {
 
             if (segment >= route.size - 1) {
                 playing = false
-                Toast.makeText(
-                    this@MainActivity,
-                    "Route completed",
-                    Toast.LENGTH_SHORT
-                ).show()
+                toast("Route completed")
                 return
             }
 
@@ -64,9 +68,11 @@ class MainActivity : Activity(), MapEventsReceiver {
 
             selected = point
             updateMarker()
+            map.controller.animateTo(point)
             sendLocation(point)
 
             step++
+
             if (step > 20) {
                 step = 0
                 segment++
@@ -79,9 +85,16 @@ class MainActivity : Activity(), MapEventsReceiver {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        Configuration.getInstance().userAgentValue = packageName
+        Configuration.getInstance().userAgentValue =
+            "$packageName/2.0"
 
-        manager = getSystemService(LOCATION_SERVICE) as LocationManager
+        manager = getSystemService(LOCATION_SERVICE)
+                as LocationManager
+
+        currentStyle = getSharedPreferences(
+            "map_settings",
+            MODE_PRIVATE
+        ).getString("style", "hybrid-v4") ?: "hybrid-v4"
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -94,11 +107,14 @@ class MainActivity : Activity(), MapEventsReceiver {
             setTextColor(Color.WHITE)
             setPadding(16, 16, 16, 12)
         }
+
         root.addView(title)
 
         val searchRow = LinearLayout(this)
+
         search = EditText(this).apply {
             hint = "Search any city or place"
+            inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.LTGRAY)
@@ -111,8 +127,10 @@ class MainActivity : Activity(), MapEventsReceiver {
 
         val searchButton = Button(this).apply {
             text = "Search"
+            isAllCaps = false
             setOnClickListener { searchPlace() }
         }
+
         searchRow.addView(searchButton)
         root.addView(searchRow)
 
@@ -134,47 +152,186 @@ class MainActivity : Activity(), MapEventsReceiver {
             textSize = 14f
             setPadding(12, 10, 12, 10)
         }
+
         root.addView(coords)
 
-        actionRow(root,
+        addMapStyleSelector(root)
+
+        actionRow(
+            root,
             "START GPS" to { startMock() },
             "STOP GPS" to { stopMock() }
         )
 
-        actionRow(root,
+        actionRow(
+            root,
             "ADD WAYPOINT" to { addWaypoint() },
             "PLAY ROUTE" to { playRoute() }
         )
 
-        actionRow(root,
+        actionRow(
+            root,
             "SAVE PLACE" to { savePlace() },
             "FAVORITES" to { showFavorites() },
             "CLEAR ROUTE" to { clearRoute() }
         )
 
         val attribution = TextView(this).apply {
-            text = "© OpenStreetMap contributors"
-            textSize = 11f
+            text = "© MapTiler  © OpenStreetMap contributors"
+            textSize = 10f
             setTextColor(Color.LTGRAY)
             setPadding(10, 5, 10, 8)
         }
+
         root.addView(attribution)
 
         setContentView(root)
+
+        applyMapStyle(currentStyle, false)
         updateMarker()
     }
+
+    // MAP STYLE SELECTOR
+
+    private fun addMapStyleSelector(parent: LinearLayout) {
+
+        val row = LinearLayout(this)
+
+        val styles = listOf(
+            "Normal" to "streets-v4",
+            "Satellite" to "satellite-v4",
+            "Hybrid" to "hybrid-v4",
+            "Terrain" to "topo-v4"
+        )
+
+        styles.forEach { item ->
+
+            val label = item.first
+            val style = item.second
+
+            val button = Button(this).apply {
+                text = label
+                textSize = 10f
+                isAllCaps = false
+                minWidth = 0
+                setPadding(2, 0, 2, 0)
+
+                setOnClickListener {
+                    applyMapStyle(style, true)
+                }
+            }
+
+            styleButtons[style] = button
+
+            row.addView(
+                button,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+        }
+
+        parent.addView(row)
+    }
+
+    private fun applyMapStyle(
+        style: String,
+        showMessage: Boolean
+    ) {
+
+        if (BuildConfig.MAPTILER_API_KEY.isBlank()) {
+            map.setTileSource(TileSourceFactory.MAPNIK)
+            toast("MapTiler API key is missing")
+            return
+        }
+
+        map.setTileSource(createMapTilerSource(style))
+
+        currentStyle = style
+
+        getSharedPreferences(
+            "map_settings",
+            MODE_PRIVATE
+        ).edit().putString("style", style).apply()
+
+        styleButtons.forEach { (key, button) ->
+
+            val active = key == style
+
+            button.backgroundTintList =
+                ColorStateList.valueOf(
+                    if (active) Color.rgb(22, 101, 52)
+                    else Color.rgb(55, 65, 81)
+                )
+
+            button.setTextColor(Color.WHITE)
+        }
+
+        map.invalidate()
+
+        if (showMessage) {
+            toast("${
+                when (style) {
+                    "streets-v4" -> "Normal"
+                    "satellite-v4" -> "Satellite"
+                    "hybrid-v4" -> "Hybrid"
+                    "topo-v4" -> "Terrain"
+                    else -> "Map"
+                }
+            } map selected")
+        }
+    }
+
+    // MAPTILER RASTER TILE SOURCE
+
+    private fun createMapTilerSource(
+        style: String
+    ): OnlineTileSourceBase {
+
+        val key = URLEncoder.encode(
+            BuildConfig.MAPTILER_API_KEY,
+            "UTF-8"
+        )
+
+        return object : OnlineTileSourceBase(
+            "MapTiler-$style",
+            0,
+            20,
+            256,
+            ".jpg",
+            arrayOf(
+                "https://api.maptiler.com/maps/$style/256/"
+            )
+        ) {
+
+            override fun getTileURLString(
+                mapTileIndex: Long
+            ): String {
+
+                return getBaseUrl() +
+                    MapTileIndex.getZoom(mapTileIndex) + "/" +
+                    MapTileIndex.getX(mapTileIndex) + "/" +
+                    MapTileIndex.getY(mapTileIndex) +
+                    ".jpg?key=$key"
+            }
+        }
+    }
+
+    // BUTTON ROWS
 
     private fun actionRow(
         parent: LinearLayout,
         vararg actions: Pair<String, () -> Unit>
     ) {
+
         val row = LinearLayout(this)
 
         actions.forEach { action ->
+
             val button = Button(this).apply {
                 text = action.first
                 isAllCaps = false
-                setOnClickListener { action.second() }
+                setOnClickListener {
+                    action.second()
+                }
             }
 
             row.addView(
@@ -186,23 +343,34 @@ class MainActivity : Activity(), MapEventsReceiver {
         parent.addView(row)
     }
 
-    override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
-        selected = p
+    // MAP INTERACTION
+
+    override fun singleTapConfirmedHelper(
+        point: GeoPoint
+    ): Boolean {
+
+        selected = point
         updateMarker()
         return true
     }
 
-    override fun longPressHelper(p: GeoPoint): Boolean {
-        selected = p
+    override fun longPressHelper(
+        point: GeoPoint
+    ): Boolean {
+
+        selected = point
         updateMarker()
         addWaypoint()
         return true
     }
 
     private fun updateMarker() {
-        marker?.let { map.overlays.remove(it) }
 
-        marker = Marker(map).apply {
+        marker?.let {
+            map.overlays.remove(it)
+        }
+
+        val newMarker = Marker(map).apply {
             position = selected
             title = "Selected GPS location"
             setAnchor(
@@ -211,7 +379,9 @@ class MainActivity : Activity(), MapEventsReceiver {
             )
         }
 
-        map.overlays.add(marker)
+        marker = newMarker
+        map.overlays.add(newMarker)
+
         coords.text = String.format(
             Locale.US,
             "Latitude: %.6f   Longitude: %.6f",
@@ -222,13 +392,18 @@ class MainActivity : Activity(), MapEventsReceiver {
         map.invalidate()
     }
 
+    // LOCATION SEARCH
+
     private fun searchPlace() {
+
         val query = search.text.toString().trim()
 
         if (query.isEmpty()) return
 
         Thread {
+
             try {
+
                 @Suppress("DEPRECATION")
                 val results = Geocoder(
                     this,
@@ -236,32 +411,44 @@ class MainActivity : Activity(), MapEventsReceiver {
                 ).getFromLocationName(query, 1)
 
                 runOnUiThread {
+
                     val address = results?.firstOrNull()
 
                     if (address != null) {
+
                         selected = GeoPoint(
                             address.latitude,
                             address.longitude
                         )
+
                         updateMarker()
                         map.controller.animateTo(selected)
+
                     } else {
                         toast("Location not found")
                     }
                 }
+
             } catch (e: Exception) {
+
                 runOnUiThread {
                     toast("Search failed. Check internet.")
                 }
             }
+
         }.start()
     }
 
+    // MOCK GPS
+
     private fun ensureMockProvider(): Boolean {
-        if (checkSelfPermission(
+
+        if (
+            checkSelfPermission(
                 Manifest.permission.ACCESS_FINE_LOCATION
             ) != PackageManager.PERMISSION_GRANTED
         ) {
+
             requestPermissions(
                 arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -269,11 +456,14 @@ class MainActivity : Activity(), MapEventsReceiver {
                 ),
                 100
             )
+
             return false
         }
 
         return try {
+
             if (!mockReady) {
+
                 try {
                     manager.removeTestProvider(
                         LocationManager.GPS_PROVIDER
@@ -282,8 +472,13 @@ class MainActivity : Activity(), MapEventsReceiver {
 
                 manager.addTestProvider(
                     LocationManager.GPS_PROVIDER,
-                    false, false, false, false,
-                    true, true, true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
                     Criteria.POWER_LOW,
                     Criteria.ACCURACY_FINE
                 )
@@ -295,17 +490,23 @@ class MainActivity : Activity(), MapEventsReceiver {
 
                 mockReady = true
             }
+
             true
+
         } catch (e: SecurityException) {
+
             showSetup()
             false
+
         } catch (e: Exception) {
+
             toast("Could not start GPS provider")
             false
         }
     }
 
     private fun startMock() {
+
         if (ensureMockProvider()) {
             sendLocation(selected)
             toast("Mock location started")
@@ -313,12 +514,15 @@ class MainActivity : Activity(), MapEventsReceiver {
     }
 
     private fun sendLocation(point: GeoPoint) {
+
         if (!mockReady) return
 
         try {
+
             val location = Location(
                 LocationManager.GPS_PROVIDER
             ).apply {
+
                 latitude = point.latitude
                 longitude = point.longitude
                 accuracy = 5f
@@ -326,6 +530,7 @@ class MainActivity : Activity(), MapEventsReceiver {
                 speed = 0f
                 bearing = 0f
                 time = System.currentTimeMillis()
+
                 elapsedRealtimeNanos =
                     SystemClock.elapsedRealtimeNanos()
             }
@@ -334,57 +539,76 @@ class MainActivity : Activity(), MapEventsReceiver {
                 LocationManager.GPS_PROVIDER,
                 location
             )
+
         } catch (e: Exception) {
             toast("GPS update failed")
         }
     }
 
-    private fun stopMock() {
+    private fun stopMock(showMessage: Boolean = true) {
+
         playing = false
         handler.removeCallbacks(routeTask)
 
         try {
+
             if (mockReady) {
+
                 manager.setTestProviderEnabled(
                     LocationManager.GPS_PROVIDER,
                     false
                 )
+
                 manager.removeTestProvider(
                     LocationManager.GPS_PROVIDER
                 )
+
                 mockReady = false
             }
+
         } catch (_: Exception) {}
 
-        toast("GPS simulation stopped")
+        if (showMessage) {
+            toast("GPS simulation stopped")
+        }
     }
 
+    // ROUTE SIMULATION
+
     private fun addWaypoint() {
-        route.add(GeoPoint(
-            selected.latitude,
-            selected.longitude
-        ))
+
+        route.add(
+            GeoPoint(
+                selected.latitude,
+                selected.longitude
+            )
+        )
 
         redrawRoute()
         toast("Waypoint ${route.size} added")
     }
 
     private fun redrawRoute() {
+
         routeLine?.let {
             map.overlays.remove(it)
         }
 
         if (route.size >= 2) {
-            routeLine = Polyline().apply {
+
+            val line = Polyline().apply {
                 setPoints(route)
             }
-            map.overlays.add(routeLine)
+
+            routeLine = line
+            map.overlays.add(line)
         }
 
         map.invalidate()
     }
 
     private fun playRoute() {
+
         if (route.size < 2) {
             toast("Add at least two waypoints")
             return
@@ -395,8 +619,12 @@ class MainActivity : Activity(), MapEventsReceiver {
         playing = true
         segment = 0
         step = 0
+
         selected = route.first()
+
+        updateMarker()
         sendLocation(selected)
+
         handler.removeCallbacks(routeTask)
         handler.post(routeTask)
 
@@ -404,14 +632,20 @@ class MainActivity : Activity(), MapEventsReceiver {
     }
 
     private fun clearRoute() {
+
         playing = false
         handler.removeCallbacks(routeTask)
+
         route.clear()
         redrawRoute()
+
         toast("Route cleared")
     }
 
+    // FAVORITE LOCATIONS
+
     private fun savePlace() {
+
         val prefs = getSharedPreferences(
             "favorites",
             MODE_PRIVATE
@@ -435,6 +669,7 @@ class MainActivity : Activity(), MapEventsReceiver {
     }
 
     private fun showFavorites() {
+
         val prefs = getSharedPreferences(
             "favorites",
             MODE_PRIVATE
@@ -453,6 +688,7 @@ class MainActivity : Activity(), MapEventsReceiver {
         AlertDialog.Builder(this)
             .setTitle("Saved locations")
             .setItems(places.toTypedArray()) { _, index ->
+
                 val parts = places[index].split(",")
 
                 selected = GeoPoint(
@@ -467,7 +703,10 @@ class MainActivity : Activity(), MapEventsReceiver {
             .show()
     }
 
+    // SETUP HELP
+
     private fun showSetup() {
+
         AlertDialog.Builder(this)
             .setTitle("Enable mock location")
             .setMessage(
@@ -480,6 +719,7 @@ class MainActivity : Activity(), MapEventsReceiver {
     }
 
     private fun toast(message: String) {
+
         Toast.makeText(
             this,
             message,
@@ -487,39 +727,55 @@ class MainActivity : Activity(), MapEventsReceiver {
         ).show()
     }
 
+    // PERMISSIONS
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
+
         super.onRequestPermissionsResult(
             requestCode,
             permissions,
             grantResults
         )
 
-        if (requestCode == 100 &&
+        if (
+            requestCode == 100 &&
             grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
+            grantResults[0] ==
+            PackageManager.PERMISSION_GRANTED
         ) {
+
             startMock()
+
         } else if (requestCode == 100) {
+
             toast("Location permission required")
         }
     }
 
+    // ACTIVITY LIFECYCLE
+
     override fun onResume() {
         super.onResume()
-        if (::map.isInitialized) map.onResume()
+
+        if (::map.isInitialized) {
+            map.onResume()
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        if (::map.isInitialized) map.onPause()
+
+        if (::map.isInitialized) {
+            map.onPause()
+        }
     }
 
     override fun onDestroy() {
-        stopMock()
+        stopMock(false)
         super.onDestroy()
     }
 }
